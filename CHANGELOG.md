@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- `CopcFile::wkt_crs` and `CopcRangeReader::wkt_crs` return the OGC WKT CRS
+  record (`LASF_Projection`/2112), from the VLRs first and the EVLRs
+  otherwise, up to its first NUL; an empty record reads as `None`.
+  `CopcRangeReader::open` fetches the EVLR headers only when no VLR carries
+  the record
+
 ## 0.10.0 - 2026-11-06
 
 This release fixes coarse-LOD quality in generated files, speeds
