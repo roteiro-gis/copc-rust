@@ -37,6 +37,9 @@ const EVLR_HEADER_BYTES: u64 = 60;
 const MAX_HIERARCHY_PAGE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_HIERARCHY_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_POINT_CHUNK_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_WKT_CRS_BYTES: u64 = 16 * 1024 * 1024;
+const LASF_PROJECTION_USER_ID: &str = "LASF_Projection";
+const WKT_CRS_RECORD_ID: u16 = 2112;
 
 /// A parsed COPC file.
 #[derive(Debug, Clone)]
@@ -46,6 +49,7 @@ pub struct CopcFile {
     laszip_vlr: LazVlr,
     root_hierarchy: HierarchyPage,
     hierarchy: BTreeMap<VoxelKey, Entry>,
+    wkt_crs: Option<Vec<u8>>,
 }
 
 /// Minimal LAS header fields needed by COPC callers.
@@ -113,7 +117,9 @@ impl CopcFile {
         )?;
         let (copc_info, laszip_vlr) = extract_required_vlrs(&vlrs)?;
         validate_hierarchy_page_byte_size(copc_info.root_hier_size)?;
-        let evlrs = read_evlr_refs(reader, &header, file_len)?;
+        let evlrs = read_evlr_refs(&header, file_len, |offset, buf| {
+            read_exact_at(&mut *reader, offset, buf)
+        })?;
         let root_evlr = evlrs
             .iter()
             .find(|evlr| trim_nul(&evlr.user_id) == "copc" && evlr.record_id == 1000)
@@ -131,6 +137,12 @@ impl CopcFile {
                 copc_info.root_hier_size, root_evlr.data_len
             )));
         }
+        let wkt_crs = match find_wkt_crs_vlr(&vlrs) {
+            Some(vlr) => wkt_crs_text(&vlr.data),
+            None => read_wkt_crs_evlr(&evlrs, |offset, buf| {
+                read_exact_at(&mut *reader, offset, buf)
+            })?,
+        };
         let data_ranges = CopcDataRanges::new(&header, root_evlr.data_offset, root_evlr.data_len)?;
         let mut hierarchy_limits = HierarchyReadLimits::default();
         let root_hierarchy = read_hierarchy_page_at(
@@ -160,6 +172,7 @@ impl CopcFile {
             laszip_vlr,
             root_hierarchy,
             hierarchy,
+            wkt_crs,
         })
     }
 
@@ -169,6 +182,13 @@ impl CopcFile {
 
     pub fn copc_info(&self) -> &CopcInfo {
         &self.copc_info
+    }
+
+    /// The OGC WKT CRS record (`LASF_Projection`/2112) up to its first NUL,
+    /// taken from the VLRs before the EVLRs. `None` when the file has no such
+    /// record or the record is empty.
+    pub fn wkt_crs(&self) -> Option<&[u8]> {
+        self.wkt_crs.as_deref()
     }
 
     pub fn root_hierarchy(&self) -> &HierarchyPage {
@@ -855,13 +875,63 @@ fn read_vlrs<R: Read + Seek>(
 }
 
 fn should_store_vlr(user_id: &str, record_id: u16) -> bool {
-    (user_id == "copc" && record_id == 1) || (user_id == "laszip encoded" && record_id == 22204)
+    (user_id == "copc" && record_id == 1)
+        || (user_id == "laszip encoded" && record_id == 22204)
+        || is_wkt_crs_record(user_id, record_id)
 }
 
-fn read_evlr_refs<R: Read + Seek>(
-    reader: &mut R,
+fn is_wkt_crs_record(user_id: &str, record_id: u16) -> bool {
+    user_id == LASF_PROJECTION_USER_ID && record_id == WKT_CRS_RECORD_ID
+}
+
+pub(crate) fn find_wkt_crs_vlr(vlrs: &[Vlr]) -> Option<&Vlr> {
+    vlrs.iter()
+        .find(|vlr| is_wkt_crs_record(&vlr.user_id, vlr.record_id))
+}
+
+pub(crate) fn read_wkt_crs_evlr(
+    evlrs: &[EvlrRef],
+    mut read_at: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<Option<Vec<u8>>> {
+    let Some(evlr) = evlrs
+        .iter()
+        .find(|evlr| is_wkt_crs_record(trim_nul(&evlr.user_id), evlr.record_id))
+    else {
+        return Ok(None);
+    };
+    if evlr.data_len > MAX_WKT_CRS_BYTES {
+        return Err(Error::InvalidData(format!(
+            "WKT CRS EVLR is {} bytes, max supported is {MAX_WKT_CRS_BYTES}",
+            evlr.data_len
+        )));
+    }
+    let mut data = vec![0u8; evlr.data_len as usize];
+    read_at(evlr.data_offset, &mut data)?;
+    Ok(wkt_crs_text(&data))
+}
+
+pub(crate) fn wkt_crs_text(record: &[u8]) -> Option<Vec<u8>> {
+    // PDAL's Srs::extractWkt also ends the WKT at the first NUL and reads an empty one as no CRS
+    let end = record
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(record.len());
+    (end > 0).then(|| record[..end].to_vec())
+}
+
+fn read_exact_at<R: Read + Seek>(reader: &mut R, offset: u64, buf: &mut [u8]) -> Result<()> {
+    reader
+        .seek(SeekFrom::Start(offset))
+        .map_err(|e| Error::io("seek EVLR", e))?;
+    reader
+        .read_exact(buf)
+        .map_err(|e| Error::io("read EVLR", e))
+}
+
+pub(crate) fn read_evlr_refs(
     header: &LasHeader,
     file_len: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> Result<()>,
 ) -> Result<Vec<EvlrRef>> {
     if header.offset_to_first_evlr == 0 || header.number_of_evlrs == 0 {
         return Ok(Vec::new());
@@ -872,64 +942,34 @@ fn read_evlr_refs<R: Read + Seek>(
             header.number_of_evlrs, MAX_EVLR_COUNT
         )));
     }
-    validate_range_in_file(
-        header.offset_to_first_evlr,
-        EVLR_HEADER_BYTES,
-        file_len,
-        "first EVLR header",
-    )?;
-    reader
-        .seek(SeekFrom::Start(header.offset_to_first_evlr))
-        .map_err(|e| Error::io("seek EVLRs", e))?;
+    let mut header_start = header.offset_to_first_evlr;
     let mut evlrs = Vec::new();
     for index in 0..header.number_of_evlrs {
-        let header_start = reader
-            .stream_position()
-            .map_err(|e| Error::io("record EVLR offset", e))?;
         validate_range_in_file(header_start, EVLR_HEADER_BYTES, file_len, "EVLR header")?;
-        let reserved = reader
-            .read_u16::<LittleEndian>()
-            .map_err(|e| Error::io("read EVLR reserved", e))?;
+        let mut evlr_header = [0u8; EVLR_HEADER_BYTES as usize];
+        read_at(header_start, &mut evlr_header)?;
+        let reserved = u16::from_le_bytes([evlr_header[0], evlr_header[1]]);
         if reserved != 0 {
             return Err(Error::InvalidData(format!(
                 "EVLR {index} reserved field must be zero, got {reserved}"
             )));
         }
         let mut user_id = [0u8; 16];
-        reader
-            .read_exact(&mut user_id)
-            .map_err(|e| Error::io("read EVLR user id", e))?;
-        let record_id = reader
-            .read_u16::<LittleEndian>()
-            .map_err(|e| Error::io("read EVLR record id", e))?;
-        let data_len = reader
-            .read_u64::<LittleEndian>()
-            .map_err(|e| Error::io("read EVLR length", e))?;
-        let mut description = [0u8; 32];
-        reader
-            .read_exact(&mut description)
-            .map_err(|e| Error::io("read EVLR description", e))?;
-        let data_offset = reader
-            .stream_position()
-            .map_err(|e| Error::io("record EVLR data offset", e))?;
+        user_id.copy_from_slice(&evlr_header[2..18]);
+        let record_id = u16::from_le_bytes([evlr_header[18], evlr_header[19]]);
+        let data_len = u64::from_le_bytes(
+            evlr_header[20..28]
+                .try_into()
+                .expect("EVLR record length width"),
+        );
+        let data_offset = header_start + EVLR_HEADER_BYTES;
+        header_start = validate_range_in_file(data_offset, data_len, file_len, "EVLR data")?;
         evlrs.push(EvlrRef {
             user_id,
             record_id,
             data_offset,
             data_len,
         });
-        let expected_next = validate_range_in_file(data_offset, data_len, file_len, "EVLR data")?;
-        reader
-            .seek(SeekFrom::Start(expected_next))
-            .map_err(|e| Error::io("skip EVLR data", e))?;
-        let actual_next = reader
-            .stream_position()
-            .map_err(|e| Error::io("record next EVLR offset", e))?;
-        if actual_next != expected_next {
-            return Err(Error::InvalidData(format!(
-                "EVLR {index} cursor at {actual_next}, expected {expected_next}"
-            )));
-        }
     }
     Ok(evlrs)
 }
@@ -1029,6 +1069,14 @@ mod tests {
         let walk = file.hierarchy_walk();
         assert_eq!(walk.len(), hierarchy.len());
         assert_eq!(walk.iter().map(|entry| entry.point_count).sum::<i32>(), 12);
+    }
+
+    #[test]
+    fn wkt_crs_is_none_without_a_wkt_crs_record() {
+        let file =
+            CopcFile::from_reader(&mut Cursor::new(copc_with_child_hierarchy_page())).unwrap();
+
+        assert_eq!(None, file.wkt_crs());
     }
 
     #[test]

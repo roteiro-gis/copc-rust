@@ -88,8 +88,9 @@ write_source(&path, &source, false, bounds, &CopcWriterParams::default(), &metad
 ```
 
 Remote and partial reads go through `CopcRangeReader`, which fetches only the
-header and VLRs at open, loads hierarchy pages lazily as queries reach them,
-and coalesces adjacent chunk fetches into single range requests:
+header and VLRs at open (plus the EVLR headers when no VLR carries the WKT
+CRS), loads hierarchy pages lazily as queries reach them, and coalesces
+adjacent chunk fetches into single range requests:
 
 ```rust
 use copc_reader::{ColumnSelection, CopcRangeReader, HttpRangeReader, PointQuery};
@@ -151,6 +152,8 @@ behind a future optional feature.
 - Streaming conversion can accept caller-resolved WKT for GeoTIFF-only CRS
   inputs without adding a geodesy dependency to `copc-writer`
 - Reading LAS 1.4 point formats 6, 7, and 8 with LAZ variable-size chunks
+- Reading the WKT CRS record from the VLRs or EVLRs with `CopcFile::wkt_crs`
+  and `CopcRangeReader::wkt_crs`
 - Writing LAS 1.4 point formats 6, 7, and 8 (RGB + NIR) with LAZ variable-size chunks
 - Interior-node representative points for native LOD reads
 - Lazy remote reads over byte-range sources (`CopcRangeReader`, `RangeRead`,
