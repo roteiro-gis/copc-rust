@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.10.1 - 2026-12-22
+
 ### Added
 
 - `CopcFile::wkt_crs` and `CopcRangeReader::wkt_crs` return the OGC WKT CRS
@@ -9,6 +11,11 @@
   otherwise, up to its first NUL; an empty record reads as `None`.
   `CopcRangeReader::open` fetches the EVLR headers only when no VLR carries
   the record
+
+### Dependencies
+
+- update the transitive benchmark dependency `serde_json` to 1.0.157 to
+  address RUSTSEC-2026-0649, RUSTSEC-2026-0650, and RUSTSEC-2026-0659
 
 ## 0.10.0 - 2026-11-06
 
