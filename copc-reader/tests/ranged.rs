@@ -334,6 +334,14 @@ fn child_hierarchy_pages_load_lazily_per_query() {
         .any(|(offset, _)| *offset == child_page_offset));
 }
 
+#[test]
+fn wkt_crs_is_none_without_a_wkt_crs_record() {
+    let (bytes, _) = copc_with_child_hierarchy_page();
+    let reader = CopcRangeReader::open(RecordingSource::new(bytes)).unwrap();
+
+    assert_eq!(None, reader.wkt_crs());
+}
+
 /// Minimal COPC layout with a root page pointing at one child page; point
 /// chunks are placeholders (hierarchy queries never decode them).
 fn copc_with_child_hierarchy_page() -> (Vec<u8>, u64) {

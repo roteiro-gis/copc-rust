@@ -21,9 +21,10 @@ use crate::points::{
 };
 use crate::range_read::RangeRead;
 use crate::{
-    extract_required_vlrs, insert_point_chunk_range, point_format_for, read_las_header, read_vlrs,
-    transforms_for, validate_hierarchy_entry, validate_hierarchy_page_byte_size,
-    validate_range_in_file, CopcDataRanges, HierarchyReadLimits, LasHeader, LAS_HEADER_SIZE_14,
+    extract_required_vlrs, find_wkt_crs_vlr, insert_point_chunk_range, point_format_for,
+    read_evlr_refs, read_las_header, read_vlrs, read_wkt_crs_evlr, transforms_for,
+    validate_hierarchy_entry, validate_hierarchy_page_byte_size, validate_range_in_file,
+    wkt_crs_text, CopcDataRanges, HierarchyReadLimits, LasHeader, LAS_HEADER_SIZE_14,
 };
 
 /// Adjacent chunk ranges closer than this are fetched with one request.
@@ -113,6 +114,7 @@ pub struct CopcRangeReader<S: RangeRead> {
     loaded_point_total: u64,
     data_ranges: CopcDataRanges,
     point_ranges: BTreeMap<u64, (u64, VoxelKey)>,
+    wkt_crs: Option<Vec<u8>>,
 }
 
 impl<S: RangeRead> CopcRangeReader<S> {
@@ -153,6 +155,15 @@ impl<S: RangeRead> CopcRangeReader<S> {
         let (hierarchy_start, hierarchy_len) =
             validate_root_hierarchy_evlr(&mut source, file_len, &copc_info)?;
         let data_ranges = CopcDataRanges::new(&header, hierarchy_start, hierarchy_len)?;
+        let wkt_crs = match find_wkt_crs_vlr(&vlrs) {
+            Some(vlr) => wkt_crs_text(&vlr.data),
+            None => {
+                let evlrs = read_evlr_refs(&header, file_len, |offset, buf| {
+                    source.read_range(offset, buf)
+                })?;
+                read_wkt_crs_evlr(&evlrs, |offset, buf| source.read_range(offset, buf))?
+            }
+        };
 
         let mut reader = Self {
             source,
@@ -167,6 +178,7 @@ impl<S: RangeRead> CopcRangeReader<S> {
             loaded_point_total: 0,
             data_ranges,
             point_ranges: BTreeMap::new(),
+            wkt_crs,
         };
         let root = Entry {
             key: VoxelKey::root(),
@@ -185,6 +197,14 @@ impl<S: RangeRead> CopcRangeReader<S> {
 
     pub fn copc_info(&self) -> &CopcInfo {
         &self.copc_info
+    }
+
+    /// The OGC WKT CRS record (`LASF_Projection`/2112) up to its first NUL,
+    /// taken from the VLRs before the EVLRs. `None` when the file has no such
+    /// record or the record is empty. EVLR headers are fetched at open only
+    /// when no VLR carries the record.
+    pub fn wkt_crs(&self) -> Option<&[u8]> {
+        self.wkt_crs.as_deref()
     }
 
     /// Point-data hierarchy entries matching `query`, loading any hierarchy
